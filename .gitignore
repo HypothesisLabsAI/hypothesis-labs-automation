@@ -1,19 +1,21 @@
 # Python virtual environments & bytecode
 venv/
-_pycache__/
-*.pyc 
+.venv/
+__pycache__/
+*.pyc
 
-# Local credentials & secrets 
+# Local credentials & secrets
+.env
+token.json
+client_secrets.json
 
-.env 
-token.json 
-client_secrets.json 
-
-# Temporary rendering outputs 
-
-temp/ 
-*.mp4 
-*.mp3 
-*.wav 
-*.png 
+# Temporary rendering outputs
+temp/
+temp_build/
+run_metadata.json
+*.mp4
+*.mp3
+*.wav
+*.m4a
+*.png
 *.jpg

@@ -1,39 +1,132 @@
-name: Daily YouTube Shorts Publisher
+name: Hypothesis Labs Shorts Publisher
 
 on:
-  #schedule:
-    # Runs automatically every day at 09:00 AM UTC (completely hands-free!)
-    #- cron: '0 9 * * *'
-  workflow_dispatch: # Allows you to manually trigger a video generation anytime from GitHub!
+  schedule:
+    # Lightweight hourly gate check — actual uploads fire only on 21 randomized,
+    # non-patterned timestamps per month stored in schedule_state.json.
+    - cron: '19 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Render Short & save artifact without uploading to YouTube'
+        type: boolean
+        default: false
+      privacy_status:
+        description: 'YouTube privacy status'
+        type: choice
+        options:
+          - public
+          - unlisted
+          - private
+        default: public
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hypothesis-labs-shorts
+  cancel-in-progress: false
 
 jobs:
-  build-and-publish:
+  check-schedule:
     runs-on: ubuntu-latest
-
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
     steps:
-    - name: Checkout Code
-      uses: actions/checkout@v4
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-        cache: 'pip'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-    - name: Install System Dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y ffmpeg
+      - name: Check Randomized Monthly Schedule
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch requested — bypassing schedule gate."
+          else
+            python scheduler.py --check
+          fi
 
-    - name: Install Python Dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
+      - name: Commit New Monthly Plan (if generated)
+        if: steps.gate.outputs.state_changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add schedule_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: generate randomized monthly upload plan [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi
 
-    - name: Run Video Factory Pipeline
-      env:
-        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
-        YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
-        YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-      run: python main.py
+  build-and-publish:
+    needs: check-schedule
+    if: needs.check-schedule.outputs.should_run == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Hypothesis Labs Shorts Pipeline
+        id: pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY_STATUS: ${{ inputs.privacy_status || 'public' }}
+          IMAGE_SIZE: '1K'
+          UPDATE_SCHEDULE_STATE: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
+        run: |
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            ARGS="$ARGS --scheduled-jitter"
+          fi
+          python -u main.py $ARGS
+
+      - name: Upload Rendered Short & Metadata Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hypothesis-labs-short-${{ github.run_id }}
+          path: |
+            cloud_video.mp4
+            run_metadata.json
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Persist Topic History & Schedule State
+        if: always() && inputs.dry_run != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add topic_history.json schedule_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update topic history and randomized schedule [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi

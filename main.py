@@ -1,305 +1,178 @@
+"""Hypothesis Labs automated YouTube Shorts factory pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
 import os
-import re
-import asyncio
-import urllib.parse
-import requests
-import edge_tts
-from google import genai
-from google.genai import types
+import random
+import shutil
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
-# Robust MoviePy import handling for cloud environments
-try:
-    from moviepy.editor import ImageClip, AudioFileClip, concatenate_videoclips
-    IS_V2 = False
-except ImportError:
-    from moviepy import ImageClip, AudioFileClip, concatenate_videoclips
-    IS_V2 = True
+from audio_engine import synthesize_scene_audio
+from scheduler import mark_completed, mark_failed
+from script_engine import DEFAULT_TEXT_MODELS, generate_script
+from topics import pick_trending_topic, record_topic
+from video_engine import compile_video
+from visual_engine import generate_scene_visuals
+from youtube_uploader import upload_to_youtube
 
-# --- CONFIGURATION ---
-VIDEO_PATH = "cloud_video.mp4"
+VIDEO_PATH = Path("cloud_video.mp4")
+METADATA_PATH = Path("run_metadata.json")
+WORK_DIR = Path("temp_build")
 
-SYSTEM_INSTRUCTION = """
-You are the lead AI automated writer for 'Hypothesis Labs'.
-Generate a 50-60 second vertical video script about speculative theoretical physics, chemistry, or AI architecture.
 
-You MUST format your output exactly like this:
-
-[TITLE]
-Write an engaging, click-worthy title (under 50 characters). It MUST use speculative qualifiers (like "Speculative", "Theoretical", "Could", "Hypothesis") to protect channel compliance.
-
-SCENE_START
-[NARRATION]
-Write a high-impact, gripping narration segment here (approx. 25-30 words). Speak directly to tech-enthusiasts. No actions, hashtags, or bracketed directions. Keep sentences clean and fluid.
-[IMAGE_PROMPT]
-Write a single, highly detailed, photorealistic 8K vertical (9:16) 3D render prompt for an image generator that matches this scene's narrative.
-SCENE_END
-
-Generate EXACTLY 4 distinct scenes using the SCENE_START and SCENE_END markers for each.
-"""
-
-def generate_script():
-    print("--- STEP 1: Brainstorming Speculative Storyboard Script ---")
-    import os, time, random
-    api_key = os.environ.get("GEMINI_API_KEY")
-
-    if api_key:
-        try:
-            client = genai.Client(api_key=api_key)
-            for model_name in ["gemini-3.8-flash", "gemini-3.7-flash"]:
-                print(f"  [Script Engine] Connecting to {model_name}...")
-                for attempt in range(1, 3):
-                    try:
-                        res = client.models.generate_content(
-                            model=model_name,
-                            contents="Pick an intriguing speculative theoretical physics or AI mind topic and write the Shorts script.",
-                            config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=0.7)
-                        )
-                        if res and res.text:
-                            print(f"  [Script Engine] Script generated successfully via {model_name}!")
-                            return res.text
-                    except Exception as e:
-                        err = str(e)
-                        print(f"  [Warning] {model_name} error: {err[:65]}...")
-                        if "404" in err or "429" in err:
-                            break
-                        time.sleep(5)
-        except Exception as client_err:
-            print(f"  [Script Engine Warning] Client init error: {client_err}")
-
-    print("  [Script Engine] Gemini unavailable or rate-limited. Activating fail-safe offline storyboard...")
-    fb = [
-        "[TITLE]\nThe Quantum Vacuum Energy Engine Hypothesis\n\nSCENE_START\n[NARRATION]\nStandard quantum electrodynamics proves the vacuum is not empty space, but a boiling sea of zero-point virtual particle fluctuations.\n[IMAGE_PROMPT]\nA glowing quantum vacuum manifold with boiling virtual particles, dark sci-fi laboratory, volumetric blue lighting, 8k vertical render\nSCENE_END\n\nSCENE_START\n[NARRATION]\nThe Casimir effect confirms that placing two uncharged metallic plates nanometers apart produces an observable physical force extracted from nothing.\n[IMAGE_PROMPT]\nTwo macro-scale metallic superconducting plates suspended in a vacuum chamber, microscopic energy arcs between plates, 8k photorealistic\nSCENE_END\n\nSCENE_START\n[NARRATION]\nIf future metamaterials can dynamically alter local boundary conditions, we could theoretically tap this zero-point gradient for limitless propulsion.\n[IMAGE_PROMPT]\nFuturistic interstellar spacecraft with quantum vacuum propulsion drive warping space around it, cinematic dark sci-fi aesthetic, 8k\nSCENE_END\n\nSCENE_START\n[NARRATION]\nWhile macroscopic harvesting violates classical thermodynamics, quantum information theory suggests negative energy densities might unlock the impossible.\n[IMAGE_PROMPT]\nHolographic blueprint of a negative energy warp metric, futuristic computational interface in dark control room, 8k photorealistic\nSCENE_END"
+def _write_step_summary(meta: dict[str, Any]) -> None:
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    topic = meta.get("topic", {})
+    upload = meta.get("upload") or {}
+    lines = [
+        "## Hypothesis Labs — Shorts Pipeline Summary",
+        "",
+        f"- **Status:** {meta.get('status')}",
+        f"- **Title:** {meta.get('video_title', 'N/A')}",
+        f"- **Domain:** `{meta.get('domain', 'N/A')}`",
+        f"- **Trending Source:** {topic.get('source_name', 'N/A')} — {topic.get('title', 'N/A')}",
     ]
-    return random.choice(fb)
+    if topic.get("url"):
+        lines.append(f"- **Source URL:** {topic['url']}")
+    lines += [
+        f"- **Script Model:** `{meta.get('script_model', 'N/A')}`",
+        f"- **Visual Backend:** `{meta.get('visual_backend', 'N/A')}`",
+        f"- **Duration:** {meta.get('duration_seconds', 0):.1f}s",
+    ]
+    if upload.get("url"):
+        lines.append(f"- **YouTube URL:** {upload['url']} (`{upload.get('actual_privacy')}`)")
+    if meta.get("error"):
+        lines += ["", "### Error Details", f"```text\n{meta['error']}\n```"]
+    with open(summary_path, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
-def parse_assets(script_text):
-    import re
-    title_match = re.search(r'\[TITLE\]\s*(.*?)\s*(?:SCENE_START|$)', script_text, re.DOTALL)
-    title = title_match.group(1).strip() if title_match else "Speculative Physics Hypothesis"
-    clean_title = re.sub(r'[*#`_]', '', title)[:60]
+def run_pipeline(dry_run: bool = False, scheduled_jitter: bool = False) -> None:
+    start_ts = datetime.now(timezone.utc).isoformat()
+    meta: dict[str, Any] = {
+        "started_at": start_ts,
+        "dry_run": dry_run,
+        "status": "running",
+    }
 
-    blocks = re.findall(r'SCENE_START(.*?)SCENE_END', script_text, re.DOTALL)
-    scenes_data = []
-    for b in blocks:
-        n_match = re.search(r'\[NARRATION\]\s*(.*?)\s*(?:\[IMAGE_PROMPT\]|$)', b, re.DOTALL)
-        p_match = re.search(r'\[IMAGE_PROMPT\]\s*(.*)', b, re.DOTALL)
-        if n_match and p_match:
-            narr = re.sub(r'[*#`_\[\]]', '', n_match.group(1)).strip()
-            prompt = re.sub(r'[*#`_\[\]]', '', p_match.group(1)).strip()
-            if narr and prompt:
-                scenes_data.append((narr, prompt))
+    if scheduled_jitter and not dry_run:
+        # Random extra 0-12 minute delay so final upload time never aligns with cron minute.
+        delay_s = random.SystemRandom().randint(20, 720)
+        print(f"[Scheduler] Applying organic upload jitter: sleeping {delay_s}s...")
+        time.sleep(delay_s)
 
-    return clean_title, scenes_data
-
-
-async def generate_audio(text, file_path):
-    voice = "en-US-ChristopherNeural"  # Professional, deep narrator voice
-    clean_text = re.sub(r"[<>#]", "", text)
-    formatted_text = clean_text.replace(". ", "... ").replace("? ", "...? ").replace("! ", "...! ")
-    
-    communicate = edge_tts.Communicate(
-        text=formatted_text,
-        voice=voice,
-        rate="-8%",   # Slower rate for a cinematic, authoritative pacing
-        pitch="-5Hz"  # Deepened tone for added gravity
-    )
-    await communicate.save(file_path)
-
-def generate_image(prompt, file_path):
-    """Generates high-definition vertical visuals using Google Imagen 3."""
-    import time, os
-    from google import genai
-    from google.genai import types
+    if WORK_DIR.exists():
+        shutil.rmtree(WORK_DIR, ignore_errors=True)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY environment variable is missing.")
+    text_models = [
+        m.strip()
+        for m in os.getenv("GEMINI_TEXT_MODELS", ",".join(DEFAULT_TEXT_MODELS)).split(",")
+        if m.strip()
+    ]
 
-    client = genai.Client(api_key=api_key)
-    enhanced_prompt = (
-        f"{prompt}, vertical 9:16 composition, 8k resolution, cinematic lighting, "
-        f"photorealistic, volumetric atmosphere, dark sci-fi aesthetic, award-winning photography"
-    )
-
-    max_retries = 3
-    for attempt in range(1, max_retries + 1):
-        try:
-            print(f"  [Visual Engine] Calling Google Imagen 3 (Attempt {attempt}/{max_retries})...")
-            result = client.models.generate_images(
-                model="imagen-3.0-generate-002",
-                prompt=enhanced_prompt,
-                config=types.GenerateImagesConfig(
-                    number_of_images=1,
-                    aspect_ratio="9:16",
-                    output_mime_type="image/jpeg",
-                    person_generation="ALLOW_ADULT",
-                    safety_filter_level="BLOCK_LOW_AND_ABOVE",
-                )
-            )
-
-            for generated_image in result.generated_images:
-                with open(file_path, "wb") as out_f:
-                    out_f.write(generated_image.image.image_bytes)
-                print(f"  [Visual Engine] Successfully saved HD frame: {file_path}")
-                return
-
-        except Exception as e:
-            print(f"  [Visual Engine Warning] Imagen attempt {attempt} failed: {e}")
-            if attempt < max_retries:
-                time.sleep(3)
-            else:
-                print("  [Visual Engine Alert] Falling back to secondary generator...")
-                _generate_fallback_image(prompt, file_path)
-
-
-def _generate_fallback_image(prompt, file_path):
-    """Fallback sci-fi canvas if generation fails."""
     try:
-        from PIL import Image, ImageDraw
-        img = Image.new("RGB", (1080, 1920), color=(10, 14, 23))
-        draw = ImageDraw.Draw(img)
-        for y in range(0, 1920, 120):
-            draw.line([(0, y), (1080, y)], fill=(20, 32, 48), width=1)
-        for x in range(0, 1080, 120):
-            draw.line([(x, 0), (x, 1920)], fill=(20, 32, 48), width=1)
-        img.save(file_path)
-        print(f"  [Visual Engine] Fallback sci-fi canvas generated: {file_path}")
-    except Exception as err:
-        print(f"  [Visual Engine Critical] Fallback failed: {err}")
+        # Step 1: Discover random trending topic across all 4 sources
+        topic = pick_trending_topic(api_key=api_key, text_models=text_models)
+        meta["topic"] = topic.to_dict()
 
-def compile_scenes_to_video(scenes_data):
-    print("--- STEP 5: Stitching Multi-Scene Cinematic Montage ---")
-    clips = []
-    
-    for idx, (narration, prompt) in enumerate(scenes_data, 1):
-        audio_path = f"scene_{idx}.mp3"
-        image_path = f"scene_{idx}.png"
-        
-        print(f"Processing Scene {idx}/{len(scenes_data)} (Duration mapping...)")
-        audio = AudioFileClip(audio_path)
-        duration = audio.duration
-        
-        image_clip = ImageClip(image_path).set_duration(duration)
-        
-        # Ken Burns Zoom Effect per scene: rapid visual movement
-        if IS_V2:
-            # MoviePy v2 uses .resized
-            video_clip = image_clip.resized(lambda t: 1.0 + 0.12 * (t / duration))
-            video_clip = video_clip.with_audio(audio)
+        # Step 2: Generate structured speculative Shorts script
+        script_data, script_model = generate_script(topic=topic, api_key=api_key, text_models=text_models)
+        meta["video_title"] = script_data["title"]
+        meta["domain"] = script_data["domain"]
+        meta["script_model"] = script_model
+        meta["script"] = script_data
+
+        # Step 3: Voice synthesis + word-level timestamps
+        audio_items = synthesize_scene_audio(script_data["scenes"], WORK_DIR)
+
+        # Step 4: Hybrid visuals (Nano Banana 3 + procedural sci-fi simulations)
+        image_paths, visual_backend = generate_scene_visuals(
+            scenes=script_data["scenes"],
+            domain=script_data["domain"],
+            api_key=api_key,
+            work_dir=WORK_DIR,
+        )
+        meta["visual_backend"] = visual_backend
+
+        # Step 5: Compile polished 1080x1920 Short
+        duration = compile_video(
+            scenes=script_data["scenes"],
+            audio_items=audio_items,
+            image_paths=image_paths,
+            domain=script_data["domain"],
+            hook_label=script_data.get("hook_label", ""),
+            work_dir=WORK_DIR,
+            output_path=VIDEO_PATH,
+        )
+        meta["duration_seconds"] = round(duration, 2)
+
+        if dry_run:
+            meta["status"] = "dry_run_success"
+            print(f"\nDry run complete! Preview video saved to {VIDEO_PATH}")
         else:
-            # MoviePy v1 uses .resize
-            video_clip = image_clip.resize(lambda t: 1.0 + 0.12 * (t / duration))
-            video_clip = video_clip.set_audio(audio)
-            
-        clips.append(video_clip)
-        
-    final_video = concatenate_videoclips(clips, method="compose")
-    
-    final_video.write_videofile(
-        VIDEO_PATH,
-        fps=24,
-        codec="libx264",
-        audio_codec="aac",
-        ffmpeg_params=["-pix_fmt", "yuv420p"]
-    )
-    
-    # Close resources
-    for clip in clips:
-        clip.close()
-    final_video.close()
-    print("Multi-scene cinematic montage rendering complete!")
+            # Step 6: Upload to YouTube as Public (configurable via YOUTUBE_PRIVACY_STATUS)
+            upload_info = upload_to_youtube(
+                video_path=VIDEO_PATH,
+                script_data=script_data,
+                topic=topic.to_dict(),
+            )
+            meta["upload"] = upload_info
+            meta["status"] = "published"
 
-def upload_to_youtube(title, full_narration):
-    print("--- STEP 6: Publishing to YouTube ---")
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaFileUpload
-    from google.oauth2.credentials import Credentials
-    
-    creds = Credentials(
-        token=None,
-        refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=os.environ["YOUTUBE_CLIENT_ID"],
-        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"]
-    )
-    youtube = build("youtube", "v3", credentials=creds)
-    
-    # Description Rules: Clear educational disclaimer placed at the very top
-    description = (
-        "DISCLAIMER: This video explores a speculative, theoretical scientific design. "
-        "It is an entertaining scientific thought-experiment based on existing concepts "
-        "and is not currently peer-reviewed.\n\n"
-        f"{full_narration}\n\n"
-        "What do you think of this theoretical architecture? If we actually built this, "
-        "what bottlenecks would we hit first? Let's discuss in the comments!\n\n"
-        "Produced automatically by Hypothesis Labs."
-    )
-    
-    body = {
-        "snippet": {
-            "title": title,
-            "description": description,
-            "categoryId": "28"  # Science & Technology category
-        },
-        "status": {
-            "privacyStatus": "private",  # Uploads as Private first for safety reviews
-            "selfDeclaredSyntheticContent": True  # 100% compliant AI policy labeling
-        }
-    }
-    
-    media = MediaFileUpload(VIDEO_PATH, chunksize=-1, resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print(f"Uploading... {int(status.progress() * 100)}% complete.")
-            
-    print(f"🎉 Success! Video successfully uploaded. Video ID: {response['id']}")
+            # Record history & advance randomized schedule only after confirmed upload
+            record_topic(
+                topic=topic,
+                video_title=upload_info["title"],
+                video_id=upload_info["video_id"],
+                privacy_status=upload_info["actual_privacy"],
+            )
+            if os.getenv("UPDATE_SCHEDULE_STATE", "true").lower() == "true":
+                state = mark_completed()
+                print(
+                    f"  [Scheduler] Recorded upload {len(state['completed_uploads'])}/"
+                    f"{state['target_uploads']} for {state['month']}."
+                )
+            print(f"\nSuccess! Published: {upload_info['url']}")
 
-def main():
+    except Exception as exc:
+        meta["status"] = "failed"
+        meta["error"] = str(exc)
+        print(f"\nPipeline failed: {exc}")
+        if not dry_run and os.getenv("UPDATE_SCHEDULE_STATE", "true").lower() == "true":
+            state = mark_failed()
+            print(f"  [Scheduler] Failure backoff applied; next retry slot: {state['planned_runs'][0]}")
+        raise
+    finally:
+        meta["finished_at"] = datetime.now(timezone.utc).isoformat()
+        METADATA_PATH.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_step_summary(meta)
+        shutil.rmtree(WORK_DIR, ignore_errors=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Hypothesis Labs Shorts automation pipeline")
+    parser.add_argument("--dry-run", action="store_true", help="Render video locally without uploading to YouTube")
+    parser.add_argument(
+        "--scheduled-jitter",
+        action="store_true",
+        help="Add random pre-run delay so scheduled upload timestamps never match cron minute",
+    )
+    args = parser.parse_args()
     try:
-        # 1. Generate multi-scene script
-        raw_script = generate_script()
-        
-        # 2. Parse into Title and distinct Scenes
-        title, scenes_data = parse_assets(raw_script)
-        
-        # 3. Generate Audio assets
-        print("--- STEP 3: Synthesizing Multi-Scene Voice Tracks ---")
-        loop = asyncio.get_event_loop()
-        for idx, (narration, _) in enumerate(scenes_data, 1):
-            audio_path = f"scene_{idx}.mp3"
-            loop.run_until_complete(generate_audio(narration, audio_path))
-            
-        # 4. Generate Image assets
-        print("--- STEP 4: Downloading Multi-Scene Visual Backdrops ---")
-        for idx, (_, prompt) in enumerate(scenes_data, 1):
-            image_path = f"scene_{idx}.png"
-            generate_image(prompt, image_path)
-            
-        # 5. Compile into a Multi-Scene Video with Independent zooms
-        compile_scenes_to_video(scenes_data)
-        
-        # 6. Upload to YouTube
-        full_narration = "\n\n".join([narr for narr, _ in scenes_data])
-        upload_to_youtube(title, full_narration)
-        
-        # Cleanup temporary assets
-        for idx in range(1, len(scenes_data) + 1):
-            try:
-                os.remove(f"scene_{idx}.mp3")
-                os.remove(f"scene_{idx}.png")
-            except OSError:
-                pass
-                
-        print("\n🚀 Autopilot successfully completed. Video published to YouTube on the cloud!")
-    except Exception as e:
-        print(f"\n❌ Pipeline failed: {e}")
-        import sys
-        sys.exit(1)  # Force non-zero status code so GitHub Actions reports failures correctly
+        run_pipeline(dry_run=args.dry_run, scheduled_jitter=args.scheduled_jitter)
+    except Exception:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
