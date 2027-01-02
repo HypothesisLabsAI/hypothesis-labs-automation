@@ -436,7 +436,16 @@ def fetch_gemini_grounded_topics(
         '{"title": "...", "summary": "1-2 concise sentences", "domain": "quantum|aerodynamics|mechanical|chemistry|ai", "url": "source URL or empty string", "source_name": "publication or site"}'
     )
 
-    client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            api_version="v1beta",
+            timeout=30000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
     for model_name in text_models:
         try:
             print(f"  [Topics] Querying Gemini Search grounding ({model_name})...")
@@ -444,6 +453,7 @@ def fetch_gemini_grounded_topics(
                 model=model_name,
                 input=prompt,
                 tools=[{"type": "google_search"}],
+                timeout=30.0,
             )
             raw_text = (interaction.output_text or "").strip()
             parsed = _extract_json_array(raw_text)
@@ -470,8 +480,10 @@ def fetch_gemini_grounded_topics(
                 return candidates
         except Exception as exc:
             err = str(exc)
-            print(f"  [Topics] Gemini Search ({model_name}) failed: {err[:140]}")
-            if "401" in err or "403" in err:
+            print(f"  [Topics] Gemini Search ({model_name}) failed: {err[:160]}")
+            low = err.lower()
+            if any(k in low for k in ("401", "403", "429", "quota", "exceeded", "billing", "resource_exhausted")):
+                print("  [Topics] Skipping remaining Gemini Search grounding models (quota/billing/auth limit).")
                 break
     return []
 
