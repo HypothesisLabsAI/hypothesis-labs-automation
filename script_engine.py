@@ -280,7 +280,16 @@ def generate_script(
     if api_key:
         try:
             from google import genai
-            client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+            from google.genai import types
+
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    api_version="v1beta",
+                    timeout=45000,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
             for model_name in models:
                 print(f"  [Script Engine] Trying {model_name}...")
                 for attempt in range(1, 3):
@@ -290,6 +299,7 @@ def generate_script(
                             system_instruction=SYSTEM_INSTRUCTION,
                             input=user_prompt,
                             generation_config={"temperature": 0.75},
+                            timeout=45.0,
                         )
                         raw_text = (interaction.output_text or "").strip()
                         parsed = _extract_json_object(raw_text)
@@ -305,10 +315,11 @@ def generate_script(
                         print(f"  [Script Engine Warning] {model_name} returned unparseable JSON (attempt {attempt}).")
                     except Exception as exc:
                         err = str(exc)
-                        print(f"  [Script Engine Warning] {model_name} attempt {attempt} failed: {err[:140]}")
-                        if any(code in err for code in ("404", "401", "403", "429")):
+                        print(f"  [Script Engine Warning] {model_name} attempt {attempt} failed: {err[:160]}")
+                        low = err.lower()
+                        if any(code in low for code in ("404", "401", "403", "429", "quota", "exceeded", "billing")):
                             break
-                        time.sleep(2.5 * attempt)
+                        time.sleep(2.0 * attempt)
         except Exception as exc:
             print(f"  [Script Engine Warning] Client init error: {exc}")
 

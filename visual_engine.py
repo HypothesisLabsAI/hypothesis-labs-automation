@@ -509,7 +509,16 @@ def generate_scene_visuals(
     if ai_enabled:
         try:
             from google import genai
-            client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+            from google.genai import types
+
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    api_version="v1beta",
+                    timeout=40000,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
         except Exception as exc:
             print(f"  [Visual Engine] Could not init Gemini client: {exc}")
             ai_enabled = False
@@ -542,6 +551,7 @@ def generate_scene_visuals(
                             "aspect_ratio": "9:16",
                             "image_size": image_size,
                         },
+                        timeout=40.0,
                     )
                     output_image = getattr(interaction, "output_image", None)
                     img_data = getattr(output_image, "data", None) if output_image else None
@@ -557,14 +567,15 @@ def generate_scene_visuals(
                         print(f"  [Visual Engine] {model_name} returned no image payload.")
                 except Exception as exc:
                     err = str(exc)
+                    low = err.lower()
                     print(f"  [Visual Engine Warning] {model_name} failed on scene {idx}: {err[:180]}")
-                    if _is_billing_or_unavailable_error(err) and model_name == image_models[-1]:
-                        print("  [Visual Engine] Paid image models unavailable/blocked on this key; switching remaining scenes to procedural simulations.")
-                        ai_enabled = False
-                    elif "billing" in err.lower() or "free tier" in err.lower() or "403" in err or "401" in err:
-                        print("  [Visual Engine] Billing/permission block detected; switching directly to procedural simulations.")
+                    if any(k in low for k in ("429", "quota", "exceeded", "billing", "free tier", "paid tier", "resource_exhausted", "403", "401", "402")):
+                        print("  [Visual Engine] Paid/quota image limit detected; switching remaining scenes directly to procedural simulations.")
                         ai_enabled = False
                         break
+                    if _is_billing_or_unavailable_error(err) and model_name == image_models[-1]:
+                        print("  [Visual Engine] Image models unavailable on this key; switching remaining scenes to procedural simulations.")
+                        ai_enabled = False
                     else:
                         time.sleep(1.5)
 
