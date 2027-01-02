@@ -11,6 +11,10 @@ on:
         description: 'Render Short & save artifact without uploading to YouTube'
         type: boolean
         default: false
+      check_auth_only:
+        description: 'Only verify YouTube OAuth secrets (no render or upload)'
+        type: boolean
+        default: false
       privacy_status:
         description: 'YouTube privacy status'
         type: choice
@@ -79,17 +83,54 @@ jobs:
           cache: 'pip'
 
       - name: Install System Dependencies
+        if: inputs.check_auth_only != true
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install Python Dependencies
+        if: inputs.check_auth_only != true
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Verify YouTube OAuth Secrets Only
+        if: inputs.check_auth_only == true
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: |
+          pip install -q google-auth requests
+          python -c "
+          import os, sys
+          from google.auth.exceptions import RefreshError
+          from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
+
+          missing = [k for k in ('YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET', 'YOUTUBE_REFRESH_TOKEN') if not os.environ.get(k)]
+          if missing:
+              print('MISSING_SECRETS:', ', '.join(missing))
+              sys.exit(1)
+
+          creds = Credentials(
+              token=None,
+              refresh_token=os.environ['YOUTUBE_REFRESH_TOKEN'].strip(),
+              token_uri='https://oauth2.googleapis.com/token',
+              client_id=os.environ['YOUTUBE_CLIENT_ID'].strip(),
+              client_secret=os.environ['YOUTUBE_CLIENT_SECRET'].strip(),
+          )
+          try:
+              creds.refresh(Request())
+              print('YOUTUBE_OAUTH_STATUS: VALID')
+          except RefreshError as exc:
+              print('YOUTUBE_OAUTH_STATUS: INVALID -', exc)
+              sys.exit(1)
+          "
+
       - name: Run Hypothesis Labs Shorts Pipeline
         id: pipeline
+        if: inputs.check_auth_only != true
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
@@ -109,7 +150,7 @@ jobs:
           python -u main.py $ARGS
 
       - name: Upload Rendered Short & Metadata Artifact
-        if: always()
+        if: always() && inputs.check_auth_only != true
         uses: actions/upload-artifact@v4
         with:
           name: hypothesis-labs-short-${{ github.run_id }}
@@ -120,7 +161,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Persist Topic History & Schedule State
-        if: always() && inputs.dry_run != 'true'
+        if: always() && inputs.dry_run != true && inputs.check_auth_only != true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
